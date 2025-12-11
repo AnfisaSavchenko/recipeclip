@@ -6,6 +6,8 @@
     "lint": "expo lint"
   },
   "dependencies": {
+    "@expo-google-fonts/lato": "^0.4.1",
+    "@expo-google-fonts/playfair-display": "^0.4.2",
     "@expo/cli": "^54.0.10",
     "@expo/vector-icons": "^15.0.2",
     "@fastshot/ai": "file:./lib/fastshot-ai",
@@ -21,6 +23,7 @@
     "expo-font": "~14.0.8",
     "expo-haptics": "~15.0.7",
     "expo-image": "~3.0.10",
+    "expo-linear-gradient": "^15.0.8",
     "expo-linking": "~8.0.8",
     "expo-router": "~6.0.14",
     "expo-splash-screen": "~31.0.10",
