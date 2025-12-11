@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   View,
   Text,
@@ -5,10 +6,15 @@ import {
   Pressable,
   Dimensions,
   ImageBackground,
+  Alert,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { LinearGradient } from 'expo-linear-gradient';
+import { router } from 'expo-router';
+import * as ImagePicker from 'expo-image-picker';
 import { Colors, Typography, Spacing, BorderRadius } from '@/constants/theme';
+import { analyzeRecipeImage } from '@/services/recipeService';
+import LoadingOverlay from '@/components/LoadingOverlay';
 
 const { width, height } = Dimensions.get('window');
 
@@ -16,14 +22,96 @@ const { width, height } = Dimensions.get('window');
 const BACKGROUND_IMAGE = 'https://images.unsplash.com/photo-1586788680434-30d324b2d46f?w=800&q=80';
 
 export default function HomeScreen() {
-  const handleImportScreenshot = () => {
-    // TODO: Implement image picker functionality
-    console.log('Import Screenshot pressed');
+  const [isLoading, setIsLoading] = useState(false);
+
+  const requestPermissions = async (type: 'camera' | 'gallery'): Promise<boolean> => {
+    if (type === 'camera') {
+      const { status } = await ImagePicker.requestCameraPermissionsAsync();
+      if (status !== 'granted') {
+        Alert.alert(
+          'Permission Required',
+          'Camera permission is needed to take photos of recipes.',
+          [{ text: 'OK' }]
+        );
+        return false;
+      }
+    } else {
+      const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (status !== 'granted') {
+        Alert.alert(
+          'Permission Required',
+          'Photo library permission is needed to select screenshots.',
+          [{ text: 'OK' }]
+        );
+        return false;
+      }
+    }
+    return true;
   };
 
-  const handleScanCamera = () => {
-    // TODO: Implement camera functionality
-    console.log('Scan via Camera pressed');
+  const processImage = async (imageUri: string) => {
+    setIsLoading(true);
+
+    try {
+      const recipe = await analyzeRecipeImage(imageUri);
+
+      // Navigate to preview with the data
+      router.push({
+        pathname: '/preview',
+        params: {
+          imageUri,
+          recipeData: JSON.stringify(recipe),
+        },
+      });
+    } catch (error) {
+      console.error('Error processing image:', error);
+      Alert.alert(
+        'Analysis Failed',
+        'Could not analyze the image. Please try again with a clearer photo.',
+        [{ text: 'OK' }]
+      );
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleImportScreenshot = async () => {
+    const hasPermission = await requestPermissions('gallery');
+    if (!hasPermission) return;
+
+    try {
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'],
+        allowsEditing: false,
+        quality: 0.8,
+      });
+
+      if (!result.canceled && result.assets[0]) {
+        await processImage(result.assets[0].uri);
+      }
+    } catch (error) {
+      console.error('Error picking image:', error);
+      Alert.alert('Error', 'Failed to open photo library. Please try again.');
+    }
+  };
+
+  const handleScanCamera = async () => {
+    const hasPermission = await requestPermissions('camera');
+    if (!hasPermission) return;
+
+    try {
+      const result = await ImagePicker.launchCameraAsync({
+        allowsEditing: false,
+        quality: 0.8,
+      });
+
+      if (!result.canceled && result.assets[0]) {
+        await processImage(result.assets[0].uri);
+      }
+    } catch (error) {
+      console.error('Error taking photo:', error);
+      Alert.alert('Error', 'Failed to open camera. Please try again.');
+    }
   };
 
   return (
@@ -66,6 +154,7 @@ export default function HomeScreen() {
                   pressed && styles.ghostButtonPressed,
                 ]}
                 onPress={handleImportScreenshot}
+                disabled={isLoading}
               >
                 <Text style={styles.ghostButtonText}>Import Screenshot</Text>
               </Pressable>
@@ -76,6 +165,7 @@ export default function HomeScreen() {
                   pressed && styles.ghostButtonPressed,
                 ]}
                 onPress={handleScanCamera}
+                disabled={isLoading}
               >
                 <Text style={styles.ghostButtonText}>Scan via Camera</Text>
               </Pressable>
@@ -88,6 +178,9 @@ export default function HomeScreen() {
           </View>
         </LinearGradient>
       </ImageBackground>
+
+      {/* Loading Overlay */}
+      <LoadingOverlay visible={isLoading} message="Analyzing Recipe..." />
     </View>
   );
 }
