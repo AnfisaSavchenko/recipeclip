@@ -1,205 +1,413 @@
 /**
  * Recipe Service
  * Uses Newell AI Vision to analyze recipe images and extract data
- * Optimized with expert prompt engineering for reliable OCR and recipe extraction
+ * Features fail-safe parsing with multiple fallback strategies
  */
 
 import { analyzeImage } from '@fastshot/ai';
 import { Recipe } from '@/types/recipe';
 
 /**
- * Expert OCR and Culinary AI Prompt
- * Designed for maximum accuracy in extracting recipe data from screenshots
+ * Simplified AI Prompt - less constraining, more natural
+ * This allows the model more freedom while still guiding output
  */
-const RECIPE_ANALYSIS_PROMPT = `You are an expert OCR (Optical Character Recognition) system and professional culinary AI assistant. Your task is to analyze this image with extreme precision.
+const RECIPE_ANALYSIS_PROMPT = `Look at this image and extract the recipe information.
 
-INSTRUCTIONS:
-1. FIRST, perform careful OCR on any visible text in the image. Read ALL text exactly as it appears - every ingredient, measurement, and instruction.
-2. If the image contains recipe text (like a TikTok, Instagram, or social media screenshot):
-   - Extract the recipe title EXACTLY as written
-   - Extract ALL ingredients with their EXACT measurements (e.g., "2 cups flour", "1/2 tsp salt")
-   - Extract ALL cooking steps in order, preserving the original wording
-   - Extract any time information (prep time, cook time, total time)
-3. If the image shows only food WITHOUT text:
-   - Identify the dish visually
-   - Generate a realistic, complete recipe for that dish
-4. If you cannot identify any recipe or food content, still provide your best attempt.
+If you see text in the image (like a screenshot from TikTok or social media), read all the text carefully and extract:
+- Recipe title/name
+- List of ingredients with amounts
+- Cooking steps/instructions
+- Prep or cook time if shown
 
-OUTPUT FORMAT - You MUST respond with ONLY a raw JSON object. No explanations, no markdown, no code blocks. Just the JSON:
+If the image only shows food without text, identify the dish and suggest a recipe for it.
 
-{"title":"Recipe Name Here","ingredients":["ingredient 1 with amount","ingredient 2 with amount","ingredient 3 with amount"],"steps":["Step 1 instruction","Step 2 instruction","Step 3 instruction"],"time":"Total time estimate"}
+Please format your response as JSON like this:
+{"title": "Recipe Name", "ingredients": ["item 1", "item 2"], "steps": ["step 1", "step 2"], "time": "30 mins"}
 
-CRITICAL RULES:
-- Output ONLY the JSON object, nothing else
-- Do NOT wrap in markdown code blocks
-- Do NOT add any text before or after the JSON
-- Ensure all strings are properly escaped
-- ingredients and steps MUST be arrays of strings
-- If uncertain about measurements, include what you can read
-- Preserve original text exactly when doing OCR`;
+Include all ingredients and steps you can find. Do your best even if some parts are unclear.`;
 
 /**
- * Aggressively extracts and cleans JSON from AI response
- * Handles various edge cases: markdown blocks, conversational text, malformed responses
+ * Result type that includes parsing metadata
  */
-function extractJsonFromResponse(response: string): string {
+export interface RecipeResult extends Recipe {
+  _parsedVia?: 'json' | 'fallback';
+}
+
+// ============================================
+// FALLBACK TEXT PARSER
+// Extracts recipe data from plain text responses
+// ============================================
+
+/**
+ * Extracts a title from plain text response
+ */
+function extractTitleFromText(text: string): string {
+  // Try various title patterns
+  const patterns = [
+    /(?:title|name|recipe)[:\s]*["']?([^"'\n]+)["']?/i,
+    /^#\s*(.+)$/m,  // Markdown heading
+    /^\*\*(.+)\*\*$/m,  // Bold markdown
+    /^(?:recipe for|how to make)\s+(.+)/im,
+  ];
+
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match && match[1]?.trim()) {
+      return match[1].trim().replace(/[*#"']/g, '');
+    }
+  }
+
+  // Try to find the first substantial line as title
+  const lines = text.split('\n').map(l => l.trim()).filter(l => l.length > 3 && l.length < 100);
+  if (lines.length > 0) {
+    // Skip lines that look like meta info
+    const titleLine = lines.find(l =>
+      !l.toLowerCase().startsWith('ingredient') &&
+      !l.toLowerCase().startsWith('step') &&
+      !l.toLowerCase().startsWith('instruction') &&
+      !l.match(/^\d+\./) &&
+      !l.match(/^[-•*]/)
+    );
+    if (titleLine) {
+      return titleLine.replace(/[*#"':]/g, '').trim();
+    }
+  }
+
+  return 'Extracted Recipe';
+}
+
+/**
+ * Extracts ingredients from plain text response
+ */
+function extractIngredientsFromText(text: string): string[] {
+  const ingredients: string[] = [];
+
+  // Find ingredients section
+  const ingredientsSectionMatch = text.match(
+    /(?:ingredients?)[:\s]*\n?([\s\S]*?)(?=(?:steps?|instructions?|directions?|method|procedure|\n\n\n|$))/i
+  );
+
+  let ingredientsText = ingredientsSectionMatch ? ingredientsSectionMatch[1] : text;
+
+  // Extract bullet points, numbered items, or lines with measurements
+  const lines = ingredientsText.split('\n');
+
+  for (const line of lines) {
+    let cleaned = line.trim();
+    if (!cleaned) continue;
+
+    // Remove bullet points and numbering
+    cleaned = cleaned
+      .replace(/^[-•*▪◦]\s*/, '')
+      .replace(/^\d+[.)]\s*/, '')
+      .replace(/^[a-z][.)]\s*/i, '')
+      .trim();
+
+    // Skip empty or too short
+    if (cleaned.length < 2) continue;
+
+    // Skip if it looks like a step/instruction
+    if (cleaned.match(/^(mix|stir|add|cook|bake|heat|pour|combine|whisk|fold|preheat)/i) && cleaned.length > 50) {
+      continue;
+    }
+
+    // Skip section headers
+    if (cleaned.match(/^(ingredients?|steps?|instructions?|directions?|method|notes?)[:\s]*$/i)) {
+      continue;
+    }
+
+    // Include if it has measurement-like patterns or is short enough to be an ingredient
+    const hasMeasurement = cleaned.match(/\d+\s*(cup|tbsp|tsp|oz|lb|g|kg|ml|l|pinch|dash|stick|clove|can|package|bunch)/i);
+    const hasQuantity = cleaned.match(/^\d+[\s/]|^½|^¼|^¾|^⅓|^⅔/);
+    const isShortEnough = cleaned.length < 80;
+
+    if (hasMeasurement || hasQuantity || (isShortEnough && !cleaned.includes('.'))) {
+      ingredients.push(cleaned);
+    }
+  }
+
+  // If we didn't find ingredients in a section, try extracting from whole text
+  if (ingredients.length === 0) {
+    const measurementPattern = /(?:^|\n)\s*[-•*]?\s*(\d+[^.\n]*(?:cup|tbsp|tsp|oz|g|ml|pinch|clove)[^.\n]*)/gim;
+    let match;
+    while ((match = measurementPattern.exec(text)) !== null) {
+      if (match[1]?.trim()) {
+        ingredients.push(match[1].trim());
+      }
+    }
+  }
+
+  return ingredients.slice(0, 30); // Reasonable limit
+}
+
+/**
+ * Extracts steps from plain text response
+ */
+function extractStepsFromText(text: string): string[] {
+  const steps: string[] = [];
+
+  // Find steps/instructions section
+  const stepsSectionMatch = text.match(
+    /(?:steps?|instructions?|directions?|method|procedure)[:\s]*\n?([\s\S]*?)(?=(?:notes?|tips?|serving|\n\n\n|$))/i
+  );
+
+  let stepsText = stepsSectionMatch ? stepsSectionMatch[1] : '';
+
+  // If no section found, look for numbered steps anywhere
+  if (!stepsText) {
+    stepsText = text;
+  }
+
+  const lines = stepsText.split('\n');
+  let currentStep = '';
+
+  for (const line of lines) {
+    let cleaned = line.trim();
+    if (!cleaned) {
+      if (currentStep) {
+        steps.push(currentStep.trim());
+        currentStep = '';
+      }
+      continue;
+    }
+
+    // Check if this is a new numbered step
+    const numberedMatch = cleaned.match(/^(\d+)[.):\s]+(.+)/);
+    if (numberedMatch) {
+      if (currentStep) {
+        steps.push(currentStep.trim());
+      }
+      currentStep = numberedMatch[2];
+      continue;
+    }
+
+    // Check for bullet points that might be steps
+    const bulletMatch = cleaned.match(/^[-•*]\s*(.+)/);
+    if (bulletMatch && bulletMatch[1].length > 20) {
+      if (currentStep) {
+        steps.push(currentStep.trim());
+      }
+      currentStep = bulletMatch[1];
+      continue;
+    }
+
+    // Skip section headers
+    if (cleaned.match(/^(ingredients?|steps?|instructions?|directions?|method|notes?)[:\s]*$/i)) {
+      continue;
+    }
+
+    // Append to current step if it looks like continuation
+    if (currentStep && cleaned.length > 10) {
+      currentStep += ' ' + cleaned;
+    } else if (!currentStep && cleaned.length > 30) {
+      // Might be a step without numbering
+      const hasVerb = cleaned.match(/^(mix|stir|add|cook|bake|heat|pour|combine|whisk|fold|preheat|place|remove|let|set|cut|slice|chop)/i);
+      if (hasVerb) {
+        currentStep = cleaned;
+      }
+    }
+  }
+
+  if (currentStep) {
+    steps.push(currentStep.trim());
+  }
+
+  // Filter out very short items that are probably not real steps
+  return steps
+    .filter(s => s.length > 10)
+    .slice(0, 20); // Reasonable limit
+}
+
+/**
+ * Extracts time from plain text response
+ */
+function extractTimeFromText(text: string): string {
+  const patterns = [
+    /(?:total\s*)?time[:\s]*(\d+\s*(?:min|minute|hour|hr)s?)/i,
+    /(?:prep|cook|bake)\s*(?:time)?[:\s]*(\d+\s*(?:min|minute|hour|hr)s?)/i,
+    /(\d+\s*(?:to|-)\s*\d+\s*(?:min|minute|hour|hr)s?)/i,
+    /(\d+\s*(?:min|minute)s?(?:\s*[-+]\s*\d+\s*(?:min|minute)s?)?)/i,
+  ];
+
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match && match[1]) {
+      return match[1].trim();
+    }
+  }
+
+  return 'Not specified';
+}
+
+/**
+ * Fallback parser - extracts recipe from plain text when JSON fails
+ */
+function parseRecipeFromText(text: string): RecipeResult {
+  console.log('[RecipeService] Using fallback text parser');
+
+  const title = extractTitleFromText(text);
+  const ingredients = extractIngredientsFromText(text);
+  const steps = extractStepsFromText(text);
+  const time = extractTimeFromText(text);
+
+  console.log('[RecipeService] Fallback extracted:', {
+    title,
+    ingredientsCount: ingredients.length,
+    stepsCount: steps.length,
+    time,
+  });
+
+  return {
+    title,
+    ingredients,
+    steps,
+    time,
+    _parsedVia: 'fallback',
+  };
+}
+
+// ============================================
+// JSON PARSER
+// Primary parser for well-formatted responses
+// ============================================
+
+/**
+ * Attempts to extract and parse JSON from response
+ */
+function tryParseJson(response: string): RecipeResult | null {
   let cleaned = response.trim();
 
-  // Log raw response for debugging
-  console.log('[RecipeService] Raw AI response length:', cleaned.length);
-  console.log('[RecipeService] Raw AI response preview:', cleaned.substring(0, 200));
+  // Remove markdown code blocks
+  cleaned = cleaned.replace(/```json\s*/gi, '').replace(/```\s*/gi, '');
 
-  // Step 1: Remove markdown code blocks (various formats)
-  // Handle ```json ... ``` format
-  cleaned = cleaned.replace(/^```json\s*/i, '');
-  cleaned = cleaned.replace(/^```\s*/i, '');
-  cleaned = cleaned.replace(/\s*```$/i, '');
-
-  // Step 2: Remove any leading/trailing whitespace after block removal
-  cleaned = cleaned.trim();
-
-  // Step 3: Find the FIRST '{' and LAST '}' to extract the JSON object
+  // Find JSON object
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
 
   if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-    console.error('[RecipeService] No valid JSON braces found in response');
-    console.error('[RecipeService] Full response:', cleaned);
-    throw new Error('No valid JSON structure found in AI response');
+    return null;
   }
 
-  // Extract only the content between first { and last }
-  const jsonCandidate = cleaned.substring(firstBrace, lastBrace + 1);
+  let jsonString = cleaned.substring(firstBrace, lastBrace + 1);
 
-  console.log('[RecipeService] Extracted JSON candidate:', jsonCandidate.substring(0, 300));
-
-  return jsonCandidate;
-}
-
-/**
- * Validates and normalizes the parsed recipe object
- */
-function validateRecipe(parsed: unknown): Recipe {
-  // Type guard
-  if (typeof parsed !== 'object' || parsed === null) {
-    throw new Error('Parsed result is not an object');
-  }
-
-  const obj = parsed as Record<string, unknown>;
-
-  // Extract title - handle various cases
-  let title = 'Untitled Recipe';
-  if (typeof obj.title === 'string' && obj.title.trim()) {
-    title = obj.title.trim();
-  } else if (typeof obj.name === 'string' && obj.name.trim()) {
-    // Some responses use "name" instead of "title"
-    title = obj.name.trim();
-  }
-
-  // Extract ingredients - ensure it's an array of strings
-  let ingredients: string[] = [];
-  if (Array.isArray(obj.ingredients)) {
-    ingredients = obj.ingredients
-      .filter((item): item is string => typeof item === 'string' || typeof item === 'number')
-      .map((item) => String(item).trim())
-      .filter((item) => item.length > 0);
-  }
-
-  // Extract steps - ensure it's an array of strings
-  let steps: string[] = [];
-  if (Array.isArray(obj.steps)) {
-    steps = obj.steps
-      .filter((item): item is string => typeof item === 'string' || typeof item === 'number')
-      .map((item) => String(item).trim())
-      .filter((item) => item.length > 0);
-  } else if (Array.isArray(obj.instructions)) {
-    // Some responses use "instructions" instead of "steps"
-    steps = obj.instructions
-      .filter((item): item is string => typeof item === 'string' || typeof item === 'number')
-      .map((item) => String(item).trim())
-      .filter((item) => item.length > 0);
-  } else if (Array.isArray(obj.directions)) {
-    // Some responses use "directions"
-    steps = obj.directions
-      .filter((item): item is string => typeof item === 'string' || typeof item === 'number')
-      .map((item) => String(item).trim())
-      .filter((item) => item.length > 0);
-  }
-
-  // Extract time - handle various formats
-  let time = 'Not specified';
-  if (typeof obj.time === 'string' && obj.time.trim()) {
-    time = obj.time.trim();
-  } else if (typeof obj.totalTime === 'string' && obj.totalTime.trim()) {
-    time = obj.totalTime.trim();
-  } else if (typeof obj.cookTime === 'string' && obj.cookTime.trim()) {
-    time = obj.cookTime.trim();
-  } else if (typeof obj.prepTime === 'string' && obj.prepTime.trim()) {
-    time = `Prep: ${obj.prepTime.trim()}`;
-  }
-
-  // Validate we have at least some useful data
-  if (ingredients.length === 0 && steps.length === 0) {
-    console.warn('[RecipeService] Warning: Recipe has no ingredients or steps');
-  }
-
-  return { title, ingredients, steps, time };
-}
-
-/**
- * Parses the AI response to extract JSON recipe data
- * With aggressive cleaning and comprehensive error handling
- */
-function parseRecipeResponse(response: string): Recipe {
+  // Try to parse
   try {
-    // Step 1: Extract JSON from response
-    const jsonString = extractJsonFromResponse(response);
-
-    // Step 2: Parse JSON
-    let parsed: unknown;
+    const parsed = JSON.parse(jsonString);
+    return normalizeRecipeObject(parsed, 'json');
+  } catch {
+    // Try fixing common issues
     try {
-      parsed = JSON.parse(jsonString);
-    } catch (jsonError) {
-      // Try to fix common JSON issues
-      console.warn('[RecipeService] Initial JSON parse failed, attempting fixes...');
+      jsonString = jsonString
+        .replace(/[\u0000-\u001F]+/g, ' ')
+        .replace(/,\s*}/g, '}')
+        .replace(/,\s*]/g, ']')
+        .replace(/'/g, '"')
+        .replace(/(\w+):/g, '"$1":'); // Add quotes to unquoted keys
 
-      // Try fixing unescaped quotes in strings
-      let fixedJson = jsonString
-        .replace(/[\u0000-\u001F]+/g, ' ') // Remove control characters
-        .replace(/,\s*}/g, '}') // Remove trailing commas
-        .replace(/,\s*]/g, ']'); // Remove trailing commas in arrays
+      const parsed = JSON.parse(jsonString);
+      return normalizeRecipeObject(parsed, 'json');
+    } catch {
+      return null;
+    }
+  }
+}
 
-      try {
-        parsed = JSON.parse(fixedJson);
-        console.log('[RecipeService] JSON fixed and parsed successfully');
-      } catch {
-        console.error('[RecipeService] JSON parsing failed after fixes');
-        console.error('[RecipeService] Failed JSON string:', jsonString);
-        throw new Error('Unable to parse recipe data - invalid JSON format');
+/**
+ * Normalizes a parsed object into a Recipe
+ */
+function normalizeRecipeObject(obj: unknown, via: 'json' | 'fallback'): RecipeResult {
+  if (typeof obj !== 'object' || obj === null) {
+    throw new Error('Not an object');
+  }
+
+  const data = obj as Record<string, unknown>;
+
+  // Extract title
+  let title = 'Untitled Recipe';
+  const titleField = data.title || data.name || data.recipeName || data.recipe_name;
+  if (typeof titleField === 'string' && titleField.trim()) {
+    title = titleField.trim();
+  }
+
+  // Extract ingredients
+  let ingredients: string[] = [];
+  const ingredientsField = data.ingredients || data.ingredient_list || data.ingredientList;
+  if (Array.isArray(ingredientsField)) {
+    ingredients = ingredientsField
+      .map(item => String(item).trim())
+      .filter(item => item.length > 0);
+  }
+
+  // Extract steps
+  let steps: string[] = [];
+  const stepsField = data.steps || data.instructions || data.directions || data.method || data.procedure;
+  if (Array.isArray(stepsField)) {
+    steps = stepsField
+      .map(item => String(item).trim())
+      .filter(item => item.length > 0);
+  }
+
+  // Extract time
+  let time = 'Not specified';
+  const timeField = data.time || data.totalTime || data.total_time || data.cookTime || data.cook_time || data.prepTime || data.prep_time;
+  if (typeof timeField === 'string' && timeField.trim()) {
+    time = timeField.trim();
+  } else if (typeof timeField === 'number') {
+    time = `${timeField} minutes`;
+  }
+
+  return { title, ingredients, steps, time, _parsedVia: via };
+}
+
+// ============================================
+// MAIN PARSER
+// Tries JSON first, falls back to text extraction
+// ============================================
+
+/**
+ * Main parsing function with fallback strategy
+ */
+function parseRecipeResponse(response: string): RecipeResult {
+  console.log('[RecipeService] Parsing response, length:', response.length);
+  console.log('[RecipeService] Response preview:', response.substring(0, 300));
+
+  // Strategy 1: Try JSON parsing
+  const jsonResult = tryParseJson(response);
+  if (jsonResult && (jsonResult.ingredients.length > 0 || jsonResult.steps.length > 0)) {
+    console.log('[RecipeService] JSON parsing successful');
+    return jsonResult;
+  }
+
+  // Strategy 2: Fallback to text extraction
+  console.log('[RecipeService] JSON parsing failed or incomplete, using fallback');
+  const textResult = parseRecipeFromText(response);
+
+  // If fallback also has nothing, try combining approaches
+  if (textResult.ingredients.length === 0 && textResult.steps.length === 0) {
+    // Last resort: the AI might have just described the dish
+    // Create a minimal recipe with what we have
+    console.log('[RecipeService] Fallback found minimal data, creating basic recipe');
+
+    // Try to get any meaningful content
+    const lines = response.split('\n').filter(l => l.trim().length > 10);
+    if (lines.length > 0) {
+      textResult.title = textResult.title || lines[0].replace(/[*#"']/g, '').trim().substring(0, 60);
+      // Put remaining content as steps if nothing else
+      if (textResult.steps.length === 0) {
+        textResult.steps = lines.slice(1, 6).map(l => l.trim());
       }
     }
-
-    // Step 3: Validate and normalize
-    const recipe = validateRecipe(parsed);
-
-    console.log('[RecipeService] Successfully parsed recipe:', recipe.title);
-    console.log('[RecipeService] Ingredients count:', recipe.ingredients.length);
-    console.log('[RecipeService] Steps count:', recipe.steps.length);
-
-    return recipe;
-  } catch (error) {
-    console.error('[RecipeService] parseRecipeResponse error:', error);
-    console.error('[RecipeService] Original response:', response);
-    throw error;
   }
+
+  return textResult;
 }
 
 /**
  * Analyzes an image and extracts recipe data using Newell AI Vision
- * With optimized prompting for reliable OCR and recipe extraction
+ * Fail-safe implementation that always returns a result
  */
-export async function analyzeRecipeImage(imageUri: string): Promise<Recipe> {
-  console.log('[RecipeService] Starting analysis for image:', imageUri.substring(0, 50) + '...');
+export async function analyzeRecipeImage(imageUri: string): Promise<RecipeResult> {
+  console.log('[RecipeService] Starting analysis for image');
 
   try {
     const response = await analyzeImage({
@@ -207,22 +415,29 @@ export async function analyzeRecipeImage(imageUri: string): Promise<Recipe> {
       prompt: RECIPE_ANALYSIS_PROMPT,
     });
 
-    if (!response) {
-      console.error('[RecipeService] Empty response from AI');
+    if (!response || typeof response !== 'string' || response.trim().length === 0) {
+      console.error('[RecipeService] Empty or invalid response from AI');
       throw new Error('No response received from AI service');
     }
 
-    if (typeof response !== 'string') {
-      console.error('[RecipeService] Unexpected response type:', typeof response);
-      throw new Error('Unexpected response format from AI service');
+    const recipe = parseRecipeResponse(response);
+
+    // Ensure we always return something useful
+    if (!recipe.title && recipe.ingredients.length === 0 && recipe.steps.length === 0) {
+      throw new Error('Could not extract any recipe information from the image');
     }
 
-    return parseRecipeResponse(response);
+    console.log('[RecipeService] Final result:', {
+      title: recipe.title,
+      ingredients: recipe.ingredients.length,
+      steps: recipe.steps.length,
+      parsedVia: recipe._parsedVia,
+    });
+
+    return recipe;
   } catch (error) {
-    // Log detailed error information
     console.error('[RecipeService] analyzeRecipeImage error:', error);
 
-    // Re-throw with user-friendly message
     if (error instanceof Error) {
       throw new Error(error.message || 'Failed to analyze recipe image');
     }
