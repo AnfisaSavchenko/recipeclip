@@ -65,10 +65,23 @@ export default function HomeScreen() {
       });
     } catch (error) {
       console.error('Error processing image:', error);
+
+      // Provide helpful user feedback based on error type
+      const errorMessage = error instanceof Error ? error.message : '';
+      let userMessage = "We couldn't read the recipe from this image.";
+
+      if (errorMessage.includes('JSON') || errorMessage.includes('parse')) {
+        userMessage = "We had trouble understanding the recipe format. Please try a clearer screenshot with visible text.";
+      } else if (errorMessage.includes('No response')) {
+        userMessage = "The analysis service is temporarily unavailable. Please try again in a moment.";
+      } else if (errorMessage.includes('No valid')) {
+        userMessage = "We couldn't find recipe information in this image. Make sure the text is clearly visible.";
+      }
+
       Alert.alert(
-        'Analysis Failed',
-        'Could not analyze the image. Please try again with a clearer photo.',
-        [{ text: 'OK' }]
+        'Recipe Not Found',
+        `${userMessage}\n\nTips:\n• Use a clear, well-lit screenshot\n• Ensure recipe text is fully visible\n• Avoid blurry or cropped images`,
+        [{ text: 'Try Again', style: 'default' }]
       );
     } finally {
       setIsLoading(false);
